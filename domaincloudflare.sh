@@ -1,57 +1,48 @@
 #!/bin/bash
 
 # ============================================
-# CLOUDFLARE ALL-IN-ONE AUTOMATION SCRIPT
-# 1. Add/Find Domain -> 2. Get Zone ID -> 3. Enable Email Routing -> 4. Route to Worker
+# CLOUDFLARE BULK AUTOMATION SCRIPT (TWO-PHASE)
+# PHASE 1: Add all domains & Fetch Zone IDs
+# -> PAUSE FOR NS UPDATE <-
+# PHASE 2: Enable Email Routing & Worker for all
 # ============================================
 
-# Load environment variables from .env file if it exists
+# Load environment variables
 if [ -f .env ]; then
     source .env
 fi
 
-# Ensure the API token is loaded
-if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-    echo "Error: CLOUDFLARE_API_TOKEN is not set. Please add it to your .env file."
+if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+    echo "Error: CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is missing in .env file."
     exit 1
 fi
 
-# Ensure the Account ID is loaded
-if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-    echo "Error: CLOUDFLARE_ACCOUNT_ID is not set. Please add it to your .env file."
-    exit 1
-fi
-
-# Configuration
 API_TOKEN="$CLOUDFLARE_API_TOKEN"
 ACCOUNT_ID="$CLOUDFLARE_ACCOUNT_ID"
 WORKER_NAME="cloud-mail"
 INPUT_FILE="domains.txt"
 LOG_FILE="cloudflare_setup_log.txt"
+TMP_FILE="cf_state.tmp" # File sementara untuk menyimpan Zone ID
 
-# Check if domains.txt exists
 if [ ! -f "$INPUT_FILE" ]; then
     echo "Error: File $INPUT_FILE not found!"
     exit 1
 fi
 
-# Initialize log file
 echo "=== Cloudflare Setup Log | $(date) ===" > "$LOG_FILE"
-echo "Starting bulk automation process..." | tee -a "$LOG_FILE"
+> "$TMP_FILE" # Bersihkan file sementara jika ada sisa eksekusi sebelumnya
+
+# =========================================================
+# PHASE 1: ADD ALL DOMAINS
+# =========================================================
+echo "===================================" | tee -a "$LOG_FILE"
+echo "PHASE 1: ADDING DOMAINS TO CLOUDFLARE" | tee -a "$LOG_FILE"
 echo "===================================" | tee -a "$LOG_FILE"
 
-# Read file line by line
 while IFS= read -r domain || [ -n "$domain" ]; do
-    # Skip empty lines
-    if [ -z "$domain" ]; then
-        continue
-    fi
+    if [ -z "$domain" ]; then continue; fi
 
     echo -e "\nProcessing: $domain" | tee -a "$LOG_FILE"
-    
-    # ---------------------------------------------------------
-    # STEP 1: Add Domain OR Get Existing Zone ID
-    # ---------------------------------------------------------
     echo "  → Adding domain to Cloudflare..." | tee -a "$LOG_FILE"
     
     create_response=$(curl --silent --request POST \
@@ -59,9 +50,7 @@ while IFS= read -r domain || [ -n "$domain" ]; do
       --header "Authorization: Bearer $API_TOKEN" \
       --header "Content-Type: application/json" \
       --data '{
-        "account": {
-          "id": "'"$ACCOUNT_ID"'"
-        },
+        "account": {"id": "'"$ACCOUNT_ID"'"},
         "name": "'"$domain"'",
         "type": "full"
       }')
@@ -72,10 +61,8 @@ while IFS= read -r domain || [ -n "$domain" ]; do
     if [ "$is_success" != "true" ]; then
         error_msg=$(echo "$create_response" | jq -r '.errors[0].message // "Unknown error"')
         
-        # If error because domain already exists, fetch existing Zone ID
         if [[ "$error_msg" == *"already exists"* ]]; then
             echo "  ℹ Domain already exists. Fetching existing Zone ID..." | tee -a "$LOG_FILE"
-            
             get_response=$(curl --silent --request GET \
               --url "https://api.cloudflare.com/client/v4/zones?name=$domain" \
               --header "Authorization: Bearer $API_TOKEN" \
@@ -84,67 +71,72 @@ while IFS= read -r domain || [ -n "$domain" ]; do
             ZONE_ID=$(echo "$get_response" | jq -r '.result[0].id')
             DOMAIN_STATUS=$(echo "$get_response" | jq -r '.result[0].status')
             
-            if [ -z "$ZONE_ID" ] || [ "$ZONE_ID" == "null" ]; then
+            if [ -n "$ZONE_ID" ] && [ "$ZONE_ID" != "null" ]; then
+                echo "    - Found Zone ID: $ZONE_ID (Status: $DOMAIN_STATUS)" | tee -a "$LOG_FILE"
+                # Simpan ke file sementara
+                echo "$domain:$ZONE_ID:$DOMAIN_STATUS" >> "$TMP_FILE"
+            else
                 echo "  ⚠ Failed to fetch Zone ID. Skipping..." | tee -a "$LOG_FILE"
-                echo "-----------------------------------" | tee -a "$LOG_FILE"
-                continue
             fi
-            echo "    - Found Zone ID: $ZONE_ID (Status: $DOMAIN_STATUS)" | tee -a "$LOG_FILE"
-            
         else
-            # If error for other reason, skip this domain
             echo "  ⚠ Failed to add domain: $error_msg" | tee -a "$LOG_FILE"
-            echo "-----------------------------------" | tee -a "$LOG_FILE"
-            continue
         fi
     else
-        # If successfully added as new
+        # Jika sukses ditambahkan baru
         ZONE_ID=$(echo "$create_response" | jq -r '.result.id')
         NS_1=$(echo "$create_response" | jq -r '.result.name_servers[0]')
         NS_2=$(echo "$create_response" | jq -r '.result.name_servers[1]')
-        DOMAIN_STATUS="pending"
-
+        
         echo "  ✓ Domain successfully added!" | tee -a "$LOG_FILE"
         echo "    - Zone ID: $ZONE_ID" | tee -a "$LOG_FILE"
         echo "    - NS: $NS_1, $NS_2" | tee -a "$LOG_FILE"
-    fi
-
-    # ---------------------------------------------------------
-    # MANUAL CONFIRMATION PAUSE (Only if status is not yet active)
-    # ---------------------------------------------------------
-    if [ "$DOMAIN_STATUS" != "active" ]; then
-        echo -e "\n  ⏸ PAUSED: Please update the Nameservers for $domain at your registrar."
-        echo "  Cloudflare requires the domain to be ACTIVE before enabling Email Routing."
         
-        while true; do
-            read -p "  Have you updated the NS and is it active? (yes/skip): " user_confirm < /dev/tty
-            user_confirm=$(echo "$user_confirm" | tr '[:upper:]' '[:lower:]')
-
-            if [ "$user_confirm" = "yes" ]; then
-                echo "  → Proceeding with Email Routing setup..." | tee -a "$LOG_FILE"
-                break
-            elif [ "$user_confirm" = "skip" ]; then
-                echo "  ⏭ Skipping Email Routing for $domain." | tee -a "$LOG_FILE"
-                break
-            else
-                echo "  Invalid input. Please type 'yes' or 'skip'."
-            fi
-        done
-
-        if [ "$user_confirm" = "skip" ]; then
-            echo "-----------------------------------" | tee -a "$LOG_FILE"
-            continue
-        fi
-    else
-         echo "  ✓ Domain is already ACTIVE. Skipping manual pause." | tee -a "$LOG_FILE"
+        # Simpan ke file sementara
+        echo "$domain:$ZONE_ID:pending" >> "$TMP_FILE"
     fi
+    sleep 1
+done < "$INPUT_FILE"
 
-    # ---------------------------------------------------------
-    # STEP 2: Enable Email Routing
-    # ---------------------------------------------------------
+# =========================================================
+# GLOBAL PAUSE FOR NS UPDATE
+# =========================================================
+echo -e "\n======================================================="
+echo "⏸ PAUSED: BULK NS UPDATE REQUIRED"
+echo "Please check the logs above and update the Nameservers"
+echo "for all new domains at your respective registrars."
+echo "Cloudflare requires domains to be ACTIVE for Email Routing."
+echo "======================================================="
+
+while true; do
+    read -p "Have you updated ALL NS and are they active? (yes/exit): " user_confirm < /dev/tty
+    user_confirm=$(echo "$user_confirm" | tr '[:upper:]' '[:lower:]')
+
+    if [ "$user_confirm" = "yes" ]; then
+        echo -e "\n→ Proceeding to Phase 2 (Email Routing setup)..." | tee -a "$LOG_FILE"
+        break
+    elif [ "$user_confirm" = "exit" ]; then
+        echo "⏭ Exiting script. You can run this script again later to resume Phase 2." | tee -a "$LOG_FILE"
+        rm -f "$TMP_FILE" # Hapus file sementara
+        exit 0
+    else
+        echo "Invalid input. Please type 'yes' to continue or 'exit' to stop."
+    fi
+done
+
+# =========================================================
+# PHASE 2: ENABLE EMAIL ROUTING & WORKER
+# =========================================================
+echo -e "\n===================================" | tee -a "$LOG_FILE"
+echo "PHASE 2: CONFIGURING EMAIL ROUTING" | tee -a "$LOG_FILE"
+echo "===================================" | tee -a "$LOG_FILE"
+
+# Baca data dari file sementara yang dibuat di Fase 1
+while IFS=":" read -r domain zone_id status; do
+    echo -e "\nConfiguring: $domain" | tee -a "$LOG_FILE"
+
     echo "  → Enabling Email Routing..." | tee -a "$LOG_FILE"
     enable_response=$(curl -s -X POST \
-      "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/email/routing/enable" \
+      "https://api.cloudflare.com/client/v4/zones/$zone_id/email/routing/enable" \
       -H "Authorization: Bearer $API_TOKEN" \
       -H "Content-Type: application/json" \
       -d "{}")
@@ -155,15 +147,12 @@ while IFS= read -r domain || [ -n "$domain" ]; do
         echo "  ⚠ Failed to enable Email Routing. Ensure NS is fully resolved." | tee -a "$LOG_FILE"
     fi
 
-    # ---------------------------------------------------------
-    # STEP 3: Setup Catch-all to Worker
-    # ---------------------------------------------------------
     echo "  → Waiting 10 seconds for Cloudflare to prepare Email DNS..." | tee -a "$LOG_FILE"
     sleep 10
 
     echo "  → Setting catch-all to Worker ($WORKER_NAME)..." | tee -a "$LOG_FILE"
     rule_response=$(curl -s -X PUT \
-      "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/email/routing/rules/catch_all" \
+      "https://api.cloudflare.com/client/v4/zones/$zone_id/email/routing/rules/catch_all" \
       -H "Authorization: Bearer $API_TOKEN" \
       -H "Content-Type: application/json" \
       -d "{
@@ -175,16 +164,15 @@ while IFS= read -r domain || [ -n "$domain" ]; do
     if echo "$rule_response" | grep -q '"success":true'; then
         echo "  ✓ Catch-all successfully routed to $WORKER_NAME" | tee -a "$LOG_FILE"
     else
-        # Extract the original error message from Cloudflare
         error_detail=$(echo "$rule_response" | jq -r '.errors[0].message // "Unknown error"')
         echo "  ⚠ Failed to set Catch-all rule: $error_detail" | tee -a "$LOG_FILE"
     fi
-
     echo "-----------------------------------" | tee -a "$LOG_FILE"
-    
-    sleep 1
 
-done < "$INPUT_FILE"
+done < "$TMP_FILE"
 
-echo -e "\n✅ Done! All domains have been processed." | tee -a "$LOG_FILE"
-echo "Please open the '$LOG_FILE' file to view the complete summary." | tee -a "$LOG_FILE"
+# Bersihkan file sementara
+rm -f "$TMP_FILE"
+
+echo -e "\n✅ Done! All domains have been fully configured." | tee -a "$LOG_FILE"
+echo "Please open '$LOG_FILE' to view the complete summary." | tee -a "$LOG_FILE"
